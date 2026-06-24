@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "cosmonaut-plugin-spark.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cosmonaut-plugin-spark.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "cosmonaut-plugin-spark.fullname" . }}
+  labels:
+    {{- include "cosmonaut-plugin-spark.labels" . | nindent 4 }}
+rules:
+  # SparkApplication CRDs — full access
+  - apiGroups: ["sparkoperator.k8s.io"]
+    resources: ["sparkapplications", "scheduledsparkapplications"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  # Pod logs — to fetch driver logs
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "cosmonaut-plugin-spark.fullname" . }}
+  labels:
+    {{- include "cosmonaut-plugin-spark.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "cosmonaut-plugin-spark.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "cosmonaut-plugin-spark.fullname" . }}
+    namespace: {{ .Release.Namespace }}

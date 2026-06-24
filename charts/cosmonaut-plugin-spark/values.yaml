@@ -1,0 +1,17 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/galileostd/cosmonaut-plugin-spark
+  pullPolicy: IfNotPresent
+  tag: "v0.1.0"
+
+service:
+  port: 50051
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
