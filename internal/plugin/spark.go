@@ -230,7 +230,9 @@ func (p *Plugin) CancelJob(ctx context.Context, req *pluginv1.CancelJobRequest) 
 	}, nil
 }
 
-// GetLogs returns logs from the Spark driver pod.
+// GetLogs returns logs. With an empty JobId, it returns the Spark Operator
+// service logs (the controller pod). With a JobId, it returns that job's
+// driver pod logs.
 func (p *Plugin) GetLogs(ctx context.Context, req *pluginv1.GetLogsRequest) (*pluginv1.GetLogsResponse, error) {
 	if req.Component == nil {
 		return nil, fmt.Errorf("component is required")
@@ -246,7 +248,15 @@ func (p *Plugin) GetLogs(ctx context.Context, req *pluginv1.GetLogsRequest) (*pl
 		namespace = "default"
 	}
 
-	lines, err := k8s.GetDriverLogs(ctx, namespace, req.JobId, int64(req.TailLines))
+	var lines []string
+
+	if req.JobId == "" {
+		// Service logs: the spark-operator controller pod itself.
+		lines, err = k8s.GetServiceLogs(ctx, namespace, int64(req.TailLines))
+	} else {
+		// Job logs: the driver pod of a submitted SparkApplication.
+		lines, err = k8s.GetDriverLogs(ctx, namespace, req.JobId, int64(req.TailLines))
+	}
 	if err != nil {
 		return nil, err
 	}

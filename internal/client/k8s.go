@@ -360,3 +360,74 @@ func extractStatus(obj *unstructured.Unstructured) *SparkApplicationStatus {
 
 	return status
 }
+
+// GetServiceLogs returns logs from the Spark Operator controller pod itself
+// (the service this plugin manages), as opposed to a job's driver pod.
+// It locates the operator pod by label selector within the given namespace.
+func (c *Client) GetServiceLogs(ctx context.Context, namespace string, tailLines int64) ([]string, error) {
+	if namespace == "" {
+		namespace = "default"
+	}
+
+	// Spark Operator controller pods carry this label. We try a couple of
+	// well-known selectors to be resilient across chart versions.
+	selectors := []string{
+		"app.kubernetes.io/name=spark-operator,app.kubernetes.io/component=controller",
+		"app.kubernetes.io/name=spark-operator",
+		"app.kubernetes.io/instance=spark-operator",
+	}
+
+	var podName string
+	for _, sel := range selectors {
+		pods, err := c.clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+			LabelSelector: sel,
+			Limit:         1,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("listing spark-operator pods (selector %q): %w", sel, err)
+		}
+		if len(pods.Items) > 0 {
+			podName = pods.Items[0].Name
+			break
+		}
+	}
+
+	if podName == "" {
+		return nil, fmt.Errorf("no spark-operator controller pod found in namespace %q", namespace)
+	}
+
+	opts := &corev1.PodLogOptions{}
+	if tailLines > 0 {
+		opts.TailLines = &tailLines
+	}
+
+	raw, err := c.clientset.CoreV1().
+		Pods(namespace).
+		GetLogs(podName, opts).
+		DoRaw(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("getting logs for spark-operator pod %s/%s: %w", namespace, podName, err)
+	}
+
+	return splitLines(raw), nil
+}
+
+// splitLines converts a raw log byte buffer into individual lines.
+func splitLines(raw []byte) []string {
+	var lines []string
+	current := ""
+	for _, b := range raw {
+		if b == '\n' {
+			if current != "" {
+				lines = append(lines, current)
+			}
+			current = ""
+		} else {
+			current += string(b)
+		}
+	}
+	if current != "" {
+		lines = append(lines, current)
+	}
+	return lines
+}
