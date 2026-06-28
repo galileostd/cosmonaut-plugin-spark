@@ -208,6 +208,8 @@ type SparkApplicationStatus struct {
 	LastSubmissionTime string
 	TerminationTime    string
 	DriverInfo         map[string]string
+	Labels             map[string]string
+
 }
 
 // Get returns the current status of a SparkApplication.
@@ -357,6 +359,8 @@ func extractStatus(obj *unstructured.Unstructured) *SparkApplicationStatus {
 			}
 		}
 	}
+
+	status.Labels = obj.GetLabels()
 
 	return status
 }

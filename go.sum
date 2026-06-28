@@ -6,6 +6,8 @@ github.com/emicklei/go-restful/v3 v3.11.0 h1:rAQeMHw1c7zTmncogyy8VvRZwtkmkZ4FxER
 github.com/emicklei/go-restful/v3 v3.11.0/go.mod h1:6n3XBCmQQb25CM2LCACGz8ukIrRry+4bhvbpWn3mrbc=
 github.com/galileostd/cosmonaut-sdk v0.1.4 h1:kVJI6mMMylaAO5Ezdesd3qSKy32DJc/licVOSSo0CcI=
 github.com/galileostd/cosmonaut-sdk v0.1.4/go.mod h1:yypfvYvHFeE9TO5+AmJhp9wk0soxJcqPuFFqL8axn/E=
+github.com/galileostd/cosmonaut-sdk v0.1.5 h1:VYLomBIv6Fg3y/EeL+xFVt0SlfqBEKXzIvEAWQ/qPog=
+github.com/galileostd/cosmonaut-sdk v0.1.5/go.mod h1:yypfvYvHFeE9TO5+AmJhp9wk0soxJcqPuFFqL8axn/E=
 github.com/go-logr/logr v1.3.0/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=
 github.com/go-logr/logr v1.4.1 h1:pKouT5E8xu9zeFC39JXRDukb6JFQPXM5p5I91188VAQ=
 github.com/go-logr/logr v1.4.1/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=

@@ -3,7 +3,7 @@ module github.com/galileostd/cosmonaut-plugin-spark
 go 1.22
 
 require (
-	github.com/galileostd/cosmonaut-sdk v0.1.4
+	github.com/galileostd/cosmonaut-sdk v0.1.5
 	k8s.io/api v0.29.0
 	k8s.io/apimachinery v0.29.0
 	k8s.io/client-go v0.29.0
