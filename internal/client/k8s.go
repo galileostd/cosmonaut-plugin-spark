@@ -4,8 +4,11 @@
 package client
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -18,12 +21,23 @@ import (
 	"k8s.io/client-go/rest"
 )
 
+// wellKnownOperatorSelectors are label selectors used to find the Spark Operator
+// controller pod across different Helm chart versions.
+var wellKnownOperatorSelectors = []string{
+	"app.kubernetes.io/name=spark-operator,app.kubernetes.io/component=controller",
+	"app.kubernetes.io/name=spark-operator",
+	"app.kubernetes.io/instance=spark-operator",
+}
+
+// preferredVersions lists CRD versions in order of preference.
+var preferredVersions = []string{"v1beta2", "v1beta1", "v1"}
+
 // Client is a K8s client for managing SparkApplication CRDs.
 type Client struct {
 	dynamic   dynamic.Interface
-	clientset *kubernetes.Clientset
+	clientset kubernetes.Interface
 	discovery discovery.DiscoveryInterface
-	gvr       *schema.GroupVersionResource // resolved GVR after discovery
+	gvr       *schema.GroupVersionResource // cached after first discovery
 }
 
 // New creates a new Spark K8s client using in-cluster config.
@@ -56,24 +70,20 @@ func New() (*Client, error) {
 }
 
 // resolveGVR discovers which version of the SparkApplication CRD is
-// actually installed in the cluster. It caches the result.
+// actually installed in the cluster. The result is cached.
 func (c *Client) resolveGVR() (*schema.GroupVersionResource, error) {
 	if c.gvr != nil {
 		return c.gvr, nil
 	}
 
-	// Try versions in order of preference
-	versions := []string{"v1beta2", "v1beta1", "v1"}
 	var lastErr error
-
-	for _, v := range versions {
+	for _, v := range preferredVersions {
 		gv := fmt.Sprintf("sparkoperator.k8s.io/%s", v)
 		apiResourceList, err := c.discovery.ServerResourcesForGroupVersion(gv)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		// Find the sparkapplications resource
 		for _, r := range apiResourceList.APIResources {
 			if r.Name == "sparkapplications" {
 				c.gvr = &schema.GroupVersionResource{
@@ -86,16 +96,8 @@ func (c *Client) resolveGVR() (*schema.GroupVersionResource, error) {
 		}
 	}
 
-	return nil, fmt.Errorf("Spark Operator CRD not found: no supported version (v1beta2, v1beta1, v1) registered: %w", lastErr)
-}
-
-// gvrOrDie returns the resolved GVR or panics (for internal use).
-func (c *Client) gvrOrDie() *schema.GroupVersionResource {
-	gvr, err := c.resolveGVR()
-	if err != nil {
-		panic(err)
-	}
-	return gvr
+	return nil, fmt.Errorf("Spark Operator CRD not found: no supported version %v registered: %w",
+		preferredVersions, lastErr)
 }
 
 // SparkApplicationSpec defines the spec for a SparkApplication.
@@ -106,7 +108,7 @@ type SparkApplicationSpec struct {
 	MainClass        string
 	MainFile         string
 	Type             string // Scala, Java, Python, R
-	Mode             string // cluster
+	Mode             string // cluster, client
 	SparkVersion     string
 	ServiceAccount   string
 	DriverCores      int32
@@ -118,77 +120,89 @@ type SparkApplicationSpec struct {
 	Args             []string
 }
 
-// Submit creates a SparkApplication CRD in the cluster.
-// The Spark Operator picks it up and creates the driver + executor pods.
-func (c *Client) Submit(ctx context.Context, spec SparkApplicationSpec) error {
-	gvr := c.gvrOrDie()
+// setDefaults fills in zero values with sensible defaults.
+func (s *SparkApplicationSpec) setDefaults() {
+	if s.Namespace == "" {
+		s.Namespace = "default"
+	}
+	if s.Type == "" {
+		s.Type = "Python"
+	}
+	if s.Mode == "" {
+		s.Mode = "cluster"
+	}
+	if s.SparkVersion == "" {
+		s.SparkVersion = "3.5.0"
+	}
+	if s.ServiceAccount == "" {
+		s.ServiceAccount = "spark"
+	}
+	if s.DriverCores == 0 {
+		s.DriverCores = 1
+	}
+	if s.DriverMemory == "" {
+		s.DriverMemory = "1g"
+	}
+	if s.ExecutorCores == 0 {
+		s.ExecutorCores = 1
+	}
+	if s.ExecutorMemory == "" {
+		s.ExecutorMemory = "1g"
+	}
+	if s.ExecutorReplicas == 0 {
+		s.ExecutorReplicas = 2
+	}
+}
 
-	if spec.Namespace == "" {
-		spec.Namespace = "default"
-	}
-	if spec.Type == "" {
-		spec.Type = "Python"
-	}
-	if spec.Mode == "" {
-		spec.Mode = "cluster"
-	}
-	if spec.SparkVersion == "" {
-		spec.SparkVersion = "3.5.0"
-	}
-	if spec.ServiceAccount == "" {
-		spec.ServiceAccount = "spark"
-	}
-	if spec.DriverCores == 0 {
-		spec.DriverCores = 1
-	}
-	if spec.DriverMemory == "" {
-		spec.DriverMemory = "1g"
-	}
-	if spec.ExecutorCores == 0 {
-		spec.ExecutorCores = 1
-	}
-	if spec.ExecutorMemory == "" {
-		spec.ExecutorMemory = "1g"
-	}
-	if spec.ExecutorReplicas == 0 {
-		spec.ExecutorReplicas = 2
-	}
-
-	app := &unstructured.Unstructured{
+// toUnstructured converts the spec into an unstructured SparkApplication object.
+func (s *SparkApplicationSpec) toUnstructured(gvr *schema.GroupVersionResource) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": fmt.Sprintf("sparkoperator.k8s.io/%s", gvr.Version),
 			"kind":       "SparkApplication",
 			"metadata": map[string]interface{}{
-				"name":      spec.Name,
-				"namespace": spec.Namespace,
+				"name":      s.Name,
+				"namespace": s.Namespace,
 				"labels": map[string]interface{}{
 					"app.kubernetes.io/managed-by": "cosmonaut",
 				},
 			},
 			"spec": map[string]interface{}{
-				"type":         spec.Type,
-				"mode":         spec.Mode,
-				"image":        spec.Image,
-				"sparkVersion": spec.SparkVersion,
-				"mainClass":    spec.MainClass,
-				"mainApplicationFile": spec.MainFile,
-				"arguments":    spec.Args,
-				"sparkConf":    spec.SparkConf,
+				"type":                s.Type,
+				"mode":                s.Mode,
+				"image":               s.Image,
+				"sparkVersion":        s.SparkVersion,
+				"mainClass":           s.MainClass,
+				"mainApplicationFile": s.MainFile,
+				"arguments":           s.Args,
+				"sparkConf":           s.SparkConf,
 				"driver": map[string]interface{}{
-					"cores":          spec.DriverCores,
-					"memory":         spec.DriverMemory,
-					"serviceAccount": spec.ServiceAccount,
+					"cores":          s.DriverCores,
+					"memory":         s.DriverMemory,
+					"serviceAccount": s.ServiceAccount,
 				},
 				"executor": map[string]interface{}{
-					"cores":     spec.ExecutorCores,
-					"memory":    spec.ExecutorMemory,
-					"instances": spec.ExecutorReplicas,
+					"cores":     s.ExecutorCores,
+					"memory":    s.ExecutorMemory,
+					"instances": s.ExecutorReplicas,
 				},
 			},
 		},
 	}
+}
 
-	_, err := c.dynamic.Resource(*gvr).
+// Submit creates a SparkApplication CRD in the cluster.
+// The Spark Operator picks it up and creates the driver + executor pods.
+func (c *Client) Submit(ctx context.Context, spec SparkApplicationSpec) error {
+	gvr, err := c.resolveGVR()
+	if err != nil {
+		return err
+	}
+
+	spec.setDefaults()
+
+	app := spec.toUnstructured(gvr)
+	_, err = c.dynamic.Resource(*gvr).
 		Namespace(spec.Namespace).
 		Create(ctx, app, metav1.CreateOptions{})
 	if err != nil {
@@ -209,12 +223,14 @@ type SparkApplicationStatus struct {
 	TerminationTime    string
 	DriverInfo         map[string]string
 	Labels             map[string]string
-
 }
 
 // Get returns the current status of a SparkApplication.
 func (c *Client) Get(ctx context.Context, namespace, name string) (*SparkApplicationStatus, error) {
-	gvr := c.gvrOrDie()
+	gvr, err := c.resolveGVR()
+	if err != nil {
+		return nil, err
+	}
 
 	obj, err := c.dynamic.Resource(*gvr).
 		Namespace(namespace).
@@ -232,26 +248,24 @@ func (c *Client) Get(ctx context.Context, namespace, name string) (*SparkApplica
 // List returns all SparkApplications in a namespace.
 // Pass namespace="" to list across all namespaces.
 func (c *Client) List(ctx context.Context, namespace string) ([]*SparkApplicationStatus, error) {
-	gvr := c.gvrOrDie()
+	gvr, err := c.resolveGVR()
+	if err != nil {
+		return nil, err
+	}
 
 	var list *unstructured.UnstructuredList
-	var err error
-
 	if namespace == "" {
-		list, err = c.dynamic.Resource(*gvr).
-			List(ctx, metav1.ListOptions{})
+		list, err = c.dynamic.Resource(*gvr).List(ctx, metav1.ListOptions{})
 	} else {
-		list, err = c.dynamic.Resource(*gvr).
-			Namespace(namespace).
-			List(ctx, metav1.ListOptions{})
+		list, err = c.dynamic.Resource(*gvr).Namespace(namespace).List(ctx, metav1.ListOptions{})
 	}
 	if err != nil {
 		return nil, fmt.Errorf("listing SparkApplications: %w", err)
 	}
 
 	statuses := make([]*SparkApplicationStatus, len(list.Items))
-	for i, item := range list.Items {
-		statuses[i] = extractStatus(&item)
+	for i := range list.Items {
+		statuses[i] = extractStatus(&list.Items[i])
 	}
 	return statuses, nil
 }
@@ -259,9 +273,12 @@ func (c *Client) List(ctx context.Context, namespace string) ([]*SparkApplicatio
 // Delete removes a SparkApplication from the cluster.
 // This also stops the running job — the Spark Operator kills the pods.
 func (c *Client) Delete(ctx context.Context, namespace, name string) error {
-	gvr := c.gvrOrDie()
+	gvr, err := c.resolveGVR()
+	if err != nil {
+		return err
+	}
 
-	err := c.dynamic.Resource(*gvr).
+	err = c.dynamic.Resource(*gvr).
 		Namespace(namespace).
 		Delete(ctx, name, metav1.DeleteOptions{})
 	if err != nil {
@@ -275,7 +292,6 @@ func (c *Client) Delete(ctx context.Context, namespace, name string) error {
 
 // GetDriverLogs returns logs from the Spark driver pod.
 func (c *Client) GetDriverLogs(ctx context.Context, namespace, appName string, tailLines int64) ([]string, error) {
-	// driver pod name follows the convention: {appName}-driver
 	driverPodName := appName + "-driver"
 
 	opts := &corev1.PodLogOptions{}
@@ -283,33 +299,15 @@ func (c *Client) GetDriverLogs(ctx context.Context, namespace, appName string, t
 		opts.TailLines = &tailLines
 	}
 
-	req := c.clientset.CoreV1().
+	logs, err := c.clientset.CoreV1().
 		Pods(namespace).
-		GetLogs(driverPodName, opts)
-
-	logs, err := req.DoRaw(ctx)
+		GetLogs(driverPodName, opts).
+		DoRaw(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("getting driver logs for %s/%s: %w", namespace, appName, err)
 	}
 
-	// split into lines
-	var lines []string
-	current := ""
-	for _, b := range logs {
-		if b == '\n' {
-			if current != "" {
-				lines = append(lines, current)
-			}
-			current = ""
-		} else {
-			current += string(b)
-		}
-	}
-	if current != "" {
-		lines = append(lines, current)
-	}
-
-	return lines, nil
+	return splitLines(logs), nil
 }
 
 // IsOperatorHealthy checks if the Spark Operator is installed and the CRD is available.
@@ -320,49 +318,11 @@ func (c *Client) IsOperatorHealthy(ctx context.Context) error {
 		return fmt.Errorf("Spark Operator CRD not available: %w", err)
 	}
 
-	// Perform a lightweight list to verify the API is actually working
 	_, err = c.dynamic.Resource(*gvr).List(ctx, metav1.ListOptions{Limit: 1})
 	if err != nil {
 		return fmt.Errorf("Spark Operator CRD available but list operation failed: %w", err)
 	}
 	return nil
-}
-
-// extractStatus pulls status fields from an unstructured SparkApplication.
-func extractStatus(obj *unstructured.Unstructured) *SparkApplicationStatus {
-	status := &SparkApplicationStatus{
-		Name:       obj.GetName(),
-		Namespace:  obj.GetNamespace(),
-		DriverInfo: make(map[string]string),
-	}
-
-	s, found, _ := unstructured.NestedMap(obj.Object, "status")
-	if !found {
-		status.State = "UNKNOWN"
-		return status
-	}
-
-	if state, ok := s["applicationState"].(map[string]interface{}); ok {
-		if v, ok := state["state"].(string); ok {
-			status.State = v
-		}
-	}
-
-	if appID, ok := s["sparkApplicationId"].(string); ok {
-		status.AppID = appID
-	}
-
-	if driverInfo, ok := s["driverInfo"].(map[string]interface{}); ok {
-		for k, v := range driverInfo {
-			if sv, ok := v.(string); ok {
-				status.DriverInfo[k] = sv
-			}
-		}
-	}
-
-	status.Labels = obj.GetLabels()
-
-	return status
 }
 
 // GetServiceLogs returns logs from the Spark Operator controller pod itself
@@ -373,31 +333,9 @@ func (c *Client) GetServiceLogs(ctx context.Context, namespace string, tailLines
 		namespace = "default"
 	}
 
-	// Spark Operator controller pods carry this label. We try a couple of
-	// well-known selectors to be resilient across chart versions.
-	selectors := []string{
-		"app.kubernetes.io/name=spark-operator,app.kubernetes.io/component=controller",
-		"app.kubernetes.io/name=spark-operator",
-		"app.kubernetes.io/instance=spark-operator",
-	}
-
-	var podName string
-	for _, sel := range selectors {
-		pods, err := c.clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: sel,
-			Limit:         1,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("listing spark-operator pods (selector %q): %w", sel, err)
-		}
-		if len(pods.Items) > 0 {
-			podName = pods.Items[0].Name
-			break
-		}
-	}
-
-	if podName == "" {
-		return nil, fmt.Errorf("no spark-operator controller pod found in namespace %q", namespace)
+	podName, err := c.findOperatorPod(ctx, namespace)
+	if err != nil {
+		return nil, err
 	}
 
 	opts := &corev1.PodLogOptions{}
@@ -416,22 +354,75 @@ func (c *Client) GetServiceLogs(ctx context.Context, namespace string, tailLines
 	return splitLines(raw), nil
 }
 
+// findOperatorPod locates the Spark Operator controller pod by trying
+// well-known label selectors.
+func (c *Client) findOperatorPod(ctx context.Context, namespace string) (string, error) {
+	for _, sel := range wellKnownOperatorSelectors {
+		pods, err := c.clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+			LabelSelector: sel,
+			Limit:         1,
+		})
+		if err != nil {
+			return "", fmt.Errorf("listing spark-operator pods (selector %q): %w", sel, err)
+		}
+		if len(pods.Items) > 0 {
+			return pods.Items[0].Name, nil
+		}
+	}
+	return "", fmt.Errorf("no spark-operator controller pod found in namespace %q", namespace)
+}
+
 // splitLines converts a raw log byte buffer into individual lines.
 func splitLines(raw []byte) []string {
 	var lines []string
-	current := ""
-	for _, b := range raw {
-		if b == '\n' {
-			if current != "" {
-				lines = append(lines, current)
-			}
-			current = ""
-		} else {
-			current += string(b)
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line != "" {
+			lines = append(lines, line)
 		}
 	}
-	if current != "" {
-		lines = append(lines, current)
-	}
 	return lines
+}
+
+// extractStatus pulls status fields from an unstructured SparkApplication.
+func extractStatus(obj *unstructured.Unstructured) *SparkApplicationStatus {
+	status := &SparkApplicationStatus{
+		Name:       obj.GetName(),
+		Namespace:  obj.GetNamespace(),
+		DriverInfo: make(map[string]string),
+		Labels:     obj.GetLabels(),
+	}
+	if status.Labels == nil {
+		status.Labels = make(map[string]string)
+	}
+
+	s, found, _ := unstructured.NestedMap(obj.Object, "status")
+	if !found {
+		status.State = "UNKNOWN"
+		return status
+	}
+
+	if appState, ok := s["applicationState"].(map[string]interface{}); ok {
+		if v, ok := appState["state"].(string); ok {
+			status.State = v
+		}
+	}
+	if status.State == "" {
+		status.State = "UNKNOWN"
+	}
+
+	if appID, ok := s["sparkApplicationId"].(string); ok {
+		status.AppID = appID
+	}
+
+	if driverInfo, ok := s["driverInfo"].(map[string]interface{}); ok {
+		for k, v := range driverInfo {
+			if sv, ok := v.(string); ok {
+				status.DriverInfo[k] = sv
+			}
+		}
+	}
+
+	return status
 }

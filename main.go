@@ -7,8 +7,8 @@ import (
 	"log/slog"
 	"os"
 
-	sdkserver "github.com/galileostd/cosmonaut-sdk/go/server"
 	"github.com/galileostd/cosmonaut-plugin-spark/internal/plugin"
+	sdkserver "github.com/galileostd/cosmonaut-sdk/go/server"
 )
 
 func main() {

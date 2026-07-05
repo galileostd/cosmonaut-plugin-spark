@@ -7,9 +7,9 @@ import (
 	"log/slog"
 	"sync"
 
+	"github.com/galileostd/cosmonaut-plugin-spark/internal/client"
 	pluginv1 "github.com/galileostd/cosmonaut-sdk/go/plugin/v1"
 	sdkserver "github.com/galileostd/cosmonaut-sdk/go/server"
-	"github.com/galileostd/cosmonaut-plugin-spark/internal/client"
 )
 
 // Plugin implements the Cosmonaut PluginService for Apache Spark.
@@ -46,7 +46,7 @@ func (p *Plugin) Describe(_ context.Context, _ *pluginv1.DescribeRequest) (*plug
 		WorkloadType:  pluginv1.WorkloadType_WORKLOAD_TYPE_BATCH,
 		Capabilities: []*pluginv1.Capability{
 			{Type: "submit-job", Description: "Submit a SparkApplication to the cluster."},
-			{Type: "list-jobs", Description: "List all SparkApplications managed by Cosmonaut."},
+			{Type: "list-jobs", Description: "List all SparkApplications."},
 			{Type: "kill-job", Description: "Delete a SparkApplication and stop the job."},
 			{Type: "get-logs", Description: "Fetch logs from the Spark driver pod."},
 		},
@@ -70,7 +70,6 @@ func (p *Plugin) HealthCheck(ctx context.Context, req *pluginv1.HealthCheckReque
 		}, nil
 	}
 
-	// count running jobs for context
 	namespace := ""
 	if req.Component != nil {
 		namespace = req.Component.Config["namespace"]
@@ -102,7 +101,7 @@ func (p *Plugin) HealthCheck(ctx context.Context, req *pluginv1.HealthCheckReque
 }
 
 // Execute submits work to the Spark cluster.
-// Supported actions: submit-job, list-jobs, kill-job
+// Supported actions: submit-job, kill-job
 func (p *Plugin) Execute(ctx context.Context, req *pluginv1.ExecuteRequest) (*pluginv1.ExecuteResponse, error) {
 	if req.Component == nil {
 		return nil, fmt.Errorf("component is required")
@@ -111,8 +110,6 @@ func (p *Plugin) Execute(ctx context.Context, req *pluginv1.ExecuteRequest) (*pl
 	switch req.Action {
 	case "submit-job":
 		return p.submitJob(ctx, req)
-	case "list-jobs":
-		return p.listJobs(ctx, req)
 	case "kill-job":
 		return p.killJob(ctx, req)
 	default:
@@ -134,18 +131,16 @@ func (p *Plugin) GetJob(ctx context.Context, req *pluginv1.GetJobRequest) (*plug
 		return nil, err
 	}
 
-	namespace := req.Component.Config["namespace"]
-	if namespace == "" {
-		namespace = "default"
-	}
+	namespace := resolveNamespace(req.Component.Config)
 
 	status, err := k8s.Get(ctx, namespace, req.JobId)
 	if err != nil {
-		return &pluginv1.GetJobResponse{
-			JobId:   req.JobId,
-			State:   pluginv1.JobState_JOB_STATE_UNKNOWN,
-			Message: err.Error(),
-		}, nil
+		slog.Warn("GetJob failed",
+			"namespace", namespace,
+			"job_id", req.JobId,
+			"err", err,
+		)
+		return nil, fmt.Errorf("getting job %s/%s: %w", namespace, req.JobId, err)
 	}
 
 	details := map[string]string{
@@ -158,10 +153,12 @@ func (p *Plugin) GetJob(ctx context.Context, req *pluginv1.GetJobRequest) (*plug
 	}
 
 	return &pluginv1.GetJobResponse{
-		JobId:   status.Name,
-		State:   sparkStateToJobState(status.State),
-		Message: status.State,
-		Details: details,
+		JobId:    status.Name,
+		JobName:  extractJobName(status),
+		JobGroup: status.Labels["cosmonaut.galileostd.io/job-group"],
+		State:    sparkStateToJobState(status.State),
+		Message:  status.State,
+		Details:  details,
 	}, nil
 }
 
@@ -176,7 +173,7 @@ func (p *Plugin) ListJobs(ctx context.Context, req *pluginv1.ListJobsRequest) (*
 		return nil, err
 	}
 
-	namespace := req.Component.Config["namespace"]
+	namespace := resolveNamespace(req.Component.Config)
 	statuses, err := k8s.List(ctx, namespace)
 	if err != nil {
 		return nil, fmt.Errorf("listing SparkApplications: %w", err)
@@ -184,10 +181,26 @@ func (p *Plugin) ListJobs(ctx context.Context, req *pluginv1.ListJobsRequest) (*
 
 	jobs := make([]*pluginv1.GetJobResponse, 0, len(statuses))
 	for _, s := range statuses {
+		jobName := extractJobName(s)
+		jobGroup := s.Labels["cosmonaut.galileostd.io/job-group"]
+
+		if req.JobName != "" && jobName != req.JobName {
+			continue
+		}
+		if req.JobGroup != "" && jobGroup != req.JobGroup {
+			continue
+		}
+		if req.StateFilter != pluginv1.JobState_JOB_STATE_UNSPECIFIED &&
+			sparkStateToJobState(s.State) != req.StateFilter {
+			continue
+		}
+
 		jobs = append(jobs, &pluginv1.GetJobResponse{
-			JobId:   s.Name,
-			State:   sparkStateToJobState(s.State),
-			Message: s.State,
+			JobId:    s.Name,
+			JobName:  jobName,
+			JobGroup: jobGroup,
+			State:    sparkStateToJobState(s.State),
+			Message:  s.State,
 			Details: map[string]string{
 				"namespace": s.Namespace,
 				"app_id":    s.AppID,
@@ -212,10 +225,7 @@ func (p *Plugin) CancelJob(ctx context.Context, req *pluginv1.CancelJobRequest) 
 		return nil, err
 	}
 
-	namespace := req.Component.Config["namespace"]
-	if namespace == "" {
-		namespace = "default"
-	}
+	namespace := resolveNamespace(req.Component.Config)
 
 	if err := k8s.Delete(ctx, namespace, req.JobId); err != nil {
 		return &pluginv1.CancelJobResponse{
@@ -231,8 +241,7 @@ func (p *Plugin) CancelJob(ctx context.Context, req *pluginv1.CancelJobRequest) 
 }
 
 // GetLogs returns logs. With an empty JobId, it returns the Spark Operator
-// service logs (the controller pod). With a JobId, it returns that job's
-// driver pod logs.
+// service logs. With a JobId, it returns that job's driver pod logs.
 func (p *Plugin) GetLogs(ctx context.Context, req *pluginv1.GetLogsRequest) (*pluginv1.GetLogsResponse, error) {
 	if req.Component == nil {
 		return nil, fmt.Errorf("component is required")
@@ -243,18 +252,13 @@ func (p *Plugin) GetLogs(ctx context.Context, req *pluginv1.GetLogsRequest) (*pl
 		return nil, err
 	}
 
-	namespace := req.Component.Config["namespace"]
-	if namespace == "" {
-		namespace = "default"
-	}
+	namespace := resolveNamespace(req.Component.Config)
 
 	var lines []string
 
 	if req.JobId == "" {
-		// Service logs: the spark-operator controller pod itself.
 		lines, err = k8s.GetServiceLogs(ctx, namespace, int64(req.TailLines))
 	} else {
-		// Job logs: the driver pod of a submitted SparkApplication.
 		lines, err = k8s.GetDriverLogs(ctx, namespace, req.JobId, int64(req.TailLines))
 	}
 	if err != nil {
@@ -365,13 +369,7 @@ func (p *Plugin) submitJob(ctx context.Context, req *pluginv1.ExecuteRequest) (*
 		}, nil
 	}
 
-	namespace := req.Component.Config["namespace"]
-	if namespace == "" {
-		namespace = req.Payload["namespace"]
-	}
-	if namespace == "" {
-		namespace = "default"
-	}
+	namespace := resolveNamespace(req.Component.Config)
 
 	serviceAccount := req.Component.Config["service_account"]
 	if serviceAccount == "" {
@@ -420,31 +418,6 @@ func (p *Plugin) submitJob(ctx context.Context, req *pluginv1.ExecuteRequest) (*
 	}, nil
 }
 
-func (p *Plugin) listJobs(ctx context.Context, req *pluginv1.ExecuteRequest) (*pluginv1.ExecuteResponse, error) {
-	k8s, err := p.k8sClient()
-	if err != nil {
-		return nil, err
-	}
-
-	namespace := req.Component.Config["namespace"]
-	jobs, err := k8s.List(ctx, namespace)
-	if err != nil {
-		return &pluginv1.ExecuteResponse{
-			State:   pluginv1.JobState_JOB_STATE_FAILED,
-			Message: err.Error(),
-		}, nil
-	}
-
-	return &pluginv1.ExecuteResponse{
-		JobId:   "",
-		State:   pluginv1.JobState_JOB_STATE_SUCCEEDED,
-		Message: fmt.Sprintf("%d SparkApplications found", len(jobs)),
-		Result: map[string]string{
-			"count": fmt.Sprintf("%d", len(jobs)),
-		},
-	}, nil
-}
-
 func (p *Plugin) killJob(ctx context.Context, req *pluginv1.ExecuteRequest) (*pluginv1.ExecuteResponse, error) {
 	jobID := req.Payload["job_id"]
 	if jobID == "" {
@@ -459,10 +432,7 @@ func (p *Plugin) killJob(ctx context.Context, req *pluginv1.ExecuteRequest) (*pl
 		return nil, err
 	}
 
-	namespace := req.Component.Config["namespace"]
-	if namespace == "" {
-		namespace = "default"
-	}
+	namespace := resolveNamespace(req.Component.Config)
 
 	if err := k8s.Delete(ctx, namespace, jobID); err != nil {
 		return &pluginv1.ExecuteResponse{
@@ -476,6 +446,17 @@ func (p *Plugin) killJob(ctx context.Context, req *pluginv1.ExecuteRequest) (*pl
 		State:   pluginv1.JobState_JOB_STATE_CANCELED,
 		Message: fmt.Sprintf("SparkApplication %s deleted", jobID),
 	}, nil
+}
+
+// resolveNamespace extracts the target namespace from component config.
+// Falls back to "default" when empty to keep behavior consistent across
+// ListJobs, GetJob, CancelJob, GetLogs, submitJob and killJob.
+func resolveNamespace(config map[string]string) string {
+	ns := config["namespace"]
+	if ns == "" {
+		ns = "default"
+	}
+	return ns
 }
 
 // sparkStateToJobState maps Spark Operator application states to Cosmonaut job states.
@@ -494,4 +475,19 @@ func sparkStateToJobState(state string) pluginv1.JobState {
 	default:
 		return pluginv1.JobState_JOB_STATE_UNKNOWN
 	}
+}
+
+// extractJobName derives the logical job name from a SparkApplication.
+// Uses the label cosmonaut.galileostd.io/job-name if present.
+// Falls back to the CRD name.
+func extractJobName(s *client.SparkApplicationStatus) string {
+	if s.Labels != nil {
+		if name, ok := s.Labels["cosmonaut.galileostd.io/job-name"]; ok && name != "" {
+			return name
+		}
+	}
+	if s.Name != "" {
+		return s.Name
+	}
+	return "unnamed"
 }
